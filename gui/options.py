@@ -1,18 +1,8 @@
-from cProfile import label
-from dataclasses import dataclass
+
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QSpinBox, QCheckBox, QLineEdit
 )
-
-
-@dataclass
-class ChatConfig:
-    temperature: float = 0.7
-    max_tokens: int = 1024
-    thinking: bool | None = None  # None = default, True = On, False = Off
-    show_thinking: bool = False   # display reasoning_content as it streams
-    timeout: int = 120
-
+from config import ChatConfig
 
 class OptionsDialog(QDialog):
     def __init__(self, config: ChatConfig, parent=None):

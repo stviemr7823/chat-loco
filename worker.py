@@ -1,5 +1,5 @@
 from PySide6.QtCore import QObject, Signal
-from options import ChatConfig
+from config import ChatConfig
 from client import stream_chat
 
 
@@ -36,7 +36,7 @@ class ChatWorker(QObject):
                 elif kind == "reasoning" and not self.config.show_thinking:
                     continue
                 self.token_received.emit(kind, text)
-                self.finished.emit("".join(parts))
+            self.finished.emit("".join(parts))
         except Exception as exc:
             if not self._cancelled:
                 self.error_occurred.emit(str(exc))

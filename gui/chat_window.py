@@ -1,7 +1,6 @@
 
 from client import fetch_models
 from model_switcher import ModelSwitcher
-from options import ChatConfig, OptionsDialog
 from shiboken6 import isValid
 
 from worker import ChatWorker
@@ -13,12 +12,18 @@ from PySide6.QtWidgets import (
     QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox, QDialog, QFormLayout, QDialogButtonBox,
 )
 
+from memory.memory_backend import MemoryBackend, MiniGemmaBackend, ProcessBackend
+from gui.options import ChatConfig, OptionsDialog
+from gui.memory_dialog import MemorySettingsDialog
+import shlex
+
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.base_url = "http://127.0.0.1:8080"
+        self.base_url = "http://127.0.0.1:9931"
         self.setWindowTitle("ChatLoco")
         self.resize(640, 480)
         self.settings = QSettings()
@@ -26,6 +31,8 @@ class MainWindow(QMainWindow):
         self.messages: list[dict[str, str]] = []
         self.config = ChatConfig()
         self.current_model: str | None = None
+        self.backend: MemoryBackend | None = None
+        self._memory_actions: dict[str, QAction] = {}
 
         central_widget = QWidget()
         main_layout = QVBoxLayout(central_widget)
@@ -75,6 +82,30 @@ class MainWindow(QMainWindow):
         self.model_action_group.setExclusive(True)
         self.refresh_models()
 
+        memory_menu = menu.addMenu("&Memory")
+        self.memory_group = QActionGroup(self)
+        self.memory_group.setExclusive(True)
+        for label, kind in (("Off (plain chat)", "off"), ("Mini Gemma", "mini"),
+                            ("Full Gemma", "full")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(kind == "off")
+            act.triggered.connect(lambda checked=False, k=kind: self._set_backend(k))
+            self.memory_group.addAction(act)
+            memory_menu.addAction(act)
+            self._memory_actions[kind] = act
+
+        full_action = QAction("Full Gemma", self)
+        full_action.setEnabled(False)
+        memory_menu.addAction(full_action)
+        memory_menu.addSeparator()
+        mini_settings = QAction("Mini Gemma Settings...", self)
+        mini_settings.triggered.connect(self.open_memory_settings)
+        memory_menu.addAction(mini_settings)
+        new_session_action = QAction("New Session", self)
+        new_session_action.triggered.connect(self.new_session)
+        memory_menu.addAction(new_session_action)
+
     def on_token_received(self, kind: str, token: str):
         cursor = self.text_area.textCursor()
         cursor.movePosition(QTextCursor.End)
@@ -94,17 +125,20 @@ class MainWindow(QMainWindow):
         self.text_area.ensureCursorVisible()
 
     def on_stream_finished(self, full_reply: str):
-        if full_reply:
+        if self.backend is not None:
+            if full_reply:
+                self.backend.record_reply(full_reply)
+        elif full_reply:
             self.messages.append({"role": "assistant", "content": full_reply})
         elif self.messages and self.messages[-1]["role"] == "user":
-            self.messages.pop()  # stopped before any text arrived
+            self.messages.pop()
         if self._stopped:
             self.text_area.append("[stopped]")
         self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
         self.text_area.append(f"[Error: {message}]")
-        if self.messages and self.messages[-1]["role"] == "user":
+        if self.backend is None and self.messages and self.messages[-1]["role"] == "user":
             self.messages.pop()
         self._set_input_enabled(True)
 
@@ -130,6 +164,8 @@ class MainWindow(QMainWindow):
         if isinstance(thread, QThread) and isValid(thread) and thread.isRunning():
             thread.quit()
             thread.wait(3000)
+        if self.backend is not None:
+            self.backend.close()
         super().closeEvent(event)
 
     def _set_input_enabled(self, enabled: bool):
@@ -143,12 +179,23 @@ class MainWindow(QMainWindow):
         message = self.text_field.text().strip()
         if not message:
             return
+        if self.backend is not None:
+            try:
+                to_send, evidence = self.backend.prepare(message)
+            except Exception as exc:
+                QMessageBox.warning(self, "Memory Error", str(exc))
+                return
+        else:
+            self.messages.append({"role": "user", "content": message})
+            to_send, evidence = list(self.messages), ""
+
         self.text_area.append(f"{self.name}> {message}")
         self.text_field.clear()
+        if self.backend is not None:
+            self._append_note("[memory evidence]\n" + (evidence or "(none)"))
 
-        self.messages.append({"role": "user", "content": message})
         self.chat_thread = QThread(self)
-        self.worker = ChatWorker(self.base_url, list(self.messages), self.config, model = self.current_model)
+        self.worker = ChatWorker(self.base_url, to_send, self.config, model=self.current_model)
         self.worker.moveToThread(self.chat_thread)
 
         self.chat_thread.started.connect(self.worker.run)
@@ -212,6 +259,8 @@ class MainWindow(QMainWindow):
         def on_loaded(loaded_id: str):
             self.current_model = loaded_id
             self.messages.clear()
+            if self.backend is not None:
+                self.backend.new_session()
             self.text_area.append(f"\n[Switched model to {loaded_id} — history cleared]")
 
         def on_fail(err_msg: str):
@@ -223,6 +272,62 @@ class MainWindow(QMainWindow):
 
         self.switcher = ModelSwitcher(self, self.base_url, model_id, on_loaded, on_fail)
         self.switcher.start()
+
+    def _mini_settings(self) -> tuple[str, str]:
+        return (
+            self.settings.value("mini_gemma/repo", "~/PycharmProjects/mini-gemma", type=str),
+            self.settings.value("mini_gemma/db",
+                                "~/.local/share/mini-gemma/chatloco-test.sqlite3", type=str),
+        )
+
+    def _set_backend(self, kind: str):
+        if self.backend is not None:
+            self.backend.close()
+            self.backend = None
+        self.messages.clear()
+        if kind == "off":
+            self.text_area.append("\n[Memory off — history cleared]")
+            return
+        try:
+            if kind == "mini":
+                self.backend = MiniGemmaBackend(*self._mini_settings())
+            else:
+                command = self.settings.value("full_gemma/command", "", type=str).strip()
+                if not command:
+                    raise ValueError("No command set. Add a [full_gemma] section with "
+                                     "command=... to ChatLoco.conf")
+                self.backend = ProcessBackend(shlex.split(command))
+        except Exception as exc:
+            QMessageBox.warning(self, "Memory Error", f"Could not start {kind} backend:\n{exc}")
+            self._memory_actions["off"].setChecked(True)
+            self.text_area.append("\n[Memory off — history cleared]")
+            return
+        self.text_area.append(f"\n[Memory: {self.backend.label} — new session]")
+
+    def open_memory_settings(self):
+        dialog = MemorySettingsDialog(*self._mini_settings(), parent=self)
+        if dialog.exec():
+            repo, db = dialog.values()
+            self.settings.setValue("mini_gemma/repo", repo)
+            self.settings.setValue("mini_gemma/db", db)
+            if isinstance(self.backend, MiniGemmaBackend):
+                self._set_backend("mini")
+
+    def new_session(self):
+        if self.backend is not None:
+            self.backend.new_session()
+        self.messages.clear()
+        self.text_area.append("\n[New session" + (" — memory kept]" if self.backend else "]"))
+
+    def _append_note(self, text: str):
+        self.text_area.append("")
+        cursor = self.text_area.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        fmt = QTextCharFormat()
+        fmt.setForeground(QColor("gray"))
+        cursor.insertText(text, fmt)
+        self.text_area.setTextCursor(cursor)
+        self.text_area.setCurrentCharFormat(QTextCharFormat())
 
 
 

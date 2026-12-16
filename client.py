@@ -1,7 +1,6 @@
 import json
 import urllib.request
-from options import ChatConfig
-
+from config import ChatConfig
 
 def fetch_models(base_url: str, timeout: float = 10.0) -> list[str]:
     url = f"{base_url.rstrip('/')}/models"
