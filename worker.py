@@ -4,7 +4,7 @@ from client import stream_chat
 
 
 class ChatWorker(QObject):
-    token_received = Signal(str)
+    token_received = Signal(str, str)
     finished = Signal(str)
     error_occurred = Signal(str)
 
@@ -22,7 +22,7 @@ class ChatWorker(QObject):
     def run(self):
         parts = []
         try:
-            for token in stream_chat(
+            for kind, text in stream_chat(
                     self.base_url,
                     self.messages,
                     self.config,
@@ -31,9 +31,11 @@ class ChatWorker(QObject):
             ):
                 if self._cancelled:
                     break
-                parts.append(token)
-                self.token_received.emit(token)
-            if not self._cancelled:
+                if kind == "content":
+                    parts.append(text)
+                elif kind == "reasoning" and not self.config.show_thinking:
+                    continue
+                self.token_received.emit(kind, text)
                 self.finished.emit("".join(parts))
         except Exception as exc:
             if not self._cancelled:

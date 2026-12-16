@@ -58,7 +58,8 @@ def stream_chat(
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    timeout = config.timeout or None  # 0 -> no limit
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
             if should_stop is not None and should_stop():
                 return
@@ -69,7 +70,23 @@ def stream_chat(
             if data_str == "[DONE]":
                 break
             chunk = json.loads(data_str)
-            delta = chunk["choices"][0].get("delta", {})
+            timings = chunk.get("timings")
+            if timings:
+                yield "stats", _format_timings(timings)
+            choices = chunk.get("choices")
+            if not choices:
+                continue
+            delta = choices[0].get("delta", {})
+            reasoning = delta.get("reasoning_content")
+            if reasoning:
+                yield "reasoning", reasoning
             content = delta.get("content")
             if content:
-                yield content
+                yield "content", content
+
+
+def _format_timings(t: dict) -> str:
+    n = t.get("predicted_n", 0)
+    secs = t.get("predicted_ms", 0) / 1000
+    tps = t.get("predicted_per_second", 0)
+    return f"{n} tokens  {secs:.1f}s  {tps:.1f} tokens/s"

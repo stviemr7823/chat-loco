@@ -5,12 +5,12 @@ from options import ChatConfig, OptionsDialog
 from shiboken6 import isValid
 
 from worker import ChatWorker
-from PySide6.QtGui import QAction, QTextCursor, QActionGroup
-from PySide6.QtCore import QThread
+from PySide6.QtGui import QAction, QTextCursor, QActionGroup, QTextCharFormat, QColor
+from PySide6.QtCore import QThread, QSettings
 from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
-    QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox,
+    QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox, QDialog, QFormLayout, QDialogButtonBox,
 )
 
 
@@ -21,7 +21,8 @@ class MainWindow(QMainWindow):
         self.base_url = "http://127.0.0.1:8080"
         self.setWindowTitle("ChatLoco")
         self.resize(640, 480)
-        self.name = "User"
+        self.settings = QSettings()
+        self.name = self.settings.value("user_name", "User", type=str)
         self.messages: list[dict[str, str]] = []
         self.config = ChatConfig()
         self.current_model: str | None = None
@@ -37,10 +38,16 @@ class MainWindow(QMainWindow):
         self.button = QPushButton("Send")
         self.button.clicked.connect(self.send_message)
         self.text_field.returnPressed.connect(self.send_message)
+        self.button = QPushButton("Send")
+        self.button.clicked.connect(self.send_message)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_message)
 
         bottom_row = QHBoxLayout()
-        bottom_row.addWidget(self.text_field)
+        bottom_row.addWidget(self.text_field, 1)
         bottom_row.addWidget(self.button)
+        bottom_row.addWidget(self.stop_button)
 
         main_layout.addWidget(self.text_area)
         main_layout.addLayout(bottom_row)
@@ -52,6 +59,8 @@ class MainWindow(QMainWindow):
         settings_action = QAction("Model Settings", self)
         settings_action.triggered.connect(self.open_options)
         quit_action.setShortcut("Ctrl+Q")
+        name_action = QAction("User Name...", self)
+        name_action.triggered.connect(self.open_name_dialog)
 
         menu = self.menuBar()
         file_menu = menu.addMenu("&File")
@@ -59,35 +68,63 @@ class MainWindow(QMainWindow):
 
         options_menu = menu.addMenu("&Options")
         options_menu.addAction(settings_action)
+        options_menu.addAction(name_action)
 
         self.models_menu = menu.addMenu("&Models")
         self.model_action_group = QActionGroup(self)
         self.model_action_group.setExclusive(True)
         self.refresh_models()
 
-
-
-    def on_token_received(self, token: str):
+    def on_token_received(self, kind: str, token: str):
         cursor = self.text_area.textCursor()
         cursor.movePosition(QTextCursor.End)
-        cursor.insertText(token)
+        fmt = QTextCharFormat()
+        if kind == "stats":
+            fmt.setForeground(QColor("gray"))
+            token = "\n" + token
+        elif kind == "reasoning":
+            fmt.setForeground(QColor("gray"))
+            fmt.setFontItalic(True)
+        elif self._last_kind == "reasoning":
+            cursor.insertText("\n\n")
+        cursor.insertText(token, fmt)
+        self._last_kind = kind
         self.text_area.setTextCursor(cursor)
+        self.text_area.setCurrentCharFormat(QTextCharFormat())
         self.text_area.ensureCursorVisible()
 
     def on_stream_finished(self, full_reply: str):
-        self.messages.append({"role": "assistant", "content": full_reply})
+        if full_reply:
+            self.messages.append({"role": "assistant", "content": full_reply})
+        elif self.messages and self.messages[-1]["role"] == "user":
+            self.messages.pop()  # stopped before any text arrived
+        if self._stopped:
+            self.text_area.append("[stopped]")
         self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
         self.text_area.append(f"[Error: {message}]")
+        if self.messages and self.messages[-1]["role"] == "user":
+            self.messages.pop()
         self._set_input_enabled(True)
 
-    def menu_action(self):
-        print("click")
+    def open_name_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Your Name")
+        field = QLineEdit(self.name)
+        form = QFormLayout(dialog)
+        form.addRow("Display name:", field)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec():
+            self.name = field.text().strip() or "User"
+            self.settings.setValue("user_name", self.name)
 
     def closeEvent(self, event):
         worker = getattr(self, "worker", None)
-        thread = getattr(self, "thread", None)
+        thread = getattr(self, "chat_thread", None)
         if worker is not None and isValid(worker):
             worker.cancel()
         if isinstance(thread, QThread) and isValid(thread) and thread.isRunning():
@@ -98,6 +135,7 @@ class MainWindow(QMainWindow):
     def _set_input_enabled(self, enabled: bool):
         self.text_field.setEnabled(enabled)
         self.button.setEnabled(enabled)
+        self.stop_button.setEnabled(not enabled)
         if enabled:
             self.text_field.setFocus()
 
@@ -105,7 +143,7 @@ class MainWindow(QMainWindow):
         message = self.text_field.text().strip()
         if not message:
             return
-        self.text_area.append(self.name + "> "+ message)
+        self.text_area.append(f"{self.name}> {message}")
         self.text_field.clear()
 
         self.messages.append({"role": "user", "content": message})
@@ -120,9 +158,21 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self.on_stream_finished)
         self.chat_thread.finished.connect(self.chat_thread.deleteLater)
         self.worker.error_occurred.connect(self.on_stream_error)
+        self.worker.error_occurred.connect(self.worker.deleteLater)
         self.worker.error_occurred.connect(self.chat_thread.quit)
-        self.text_area.append(f"Loco> ")
+        self._last_kind = None
+        self._stopped = False
+        label = (self.current_model or "Loco")[:10]
+        self.text_area.append(f"{label}> ")
+        self._set_input_enabled(False)
         self.chat_thread.start()
+
+    def stop_message(self):
+        self._stopped = True
+        self.stop_button.setEnabled(False)  # ignore repeat clicks
+        worker = getattr(self, "worker", None)
+        if worker is not None and isValid(worker):
+            worker.cancel()
 
     def open_options(self):
         dialog = OptionsDialog(self.config, self)
