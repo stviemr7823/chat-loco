@@ -1,15 +1,16 @@
-import sys
 
+from client import fetch_models
+from model_switcher import ModelSwitcher
+from options import ChatConfig, OptionsDialog
 from shiboken6 import isValid
 
 from worker import ChatWorker
-from PySide6.QtGui import QAction, QTextCursor
+from PySide6.QtGui import QAction, QTextCursor, QActionGroup
 from PySide6.QtCore import QThread
 from PySide6.QtWidgets import (
-    QApplication,
     QLineEdit,
     QMainWindow,
-    QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox,
 )
 
 
@@ -22,6 +23,8 @@ class MainWindow(QMainWindow):
         self.resize(640, 480)
         self.name = "User"
         self.messages: list[dict[str, str]] = []
+        self.config = ChatConfig()
+        self.current_model: str | None = None
 
         central_widget = QWidget()
         main_layout = QVBoxLayout(central_widget)
@@ -46,24 +49,30 @@ class MainWindow(QMainWindow):
 
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self.close)
-        button_action2 = QAction("button_action2", self)
-        button_action2.triggered.connect(self.menu_action)
+        settings_action = QAction("Model Settings", self)
+        settings_action.triggered.connect(self.open_options)
         quit_action.setShortcut("Ctrl+Q")
 
         menu = self.menuBar()
-
         file_menu = menu.addMenu("&File")
         file_menu.addAction(quit_action)
 
         options_menu = menu.addMenu("&Options")
-        options_menu.addAction(button_action2)
+        options_menu.addAction(settings_action)
+
+        self.models_menu = menu.addMenu("&Models")
+        self.model_action_group = QActionGroup(self)
+        self.model_action_group.setExclusive(True)
+        self.refresh_models()
+
+
 
     def on_token_received(self, token: str):
         cursor = self.text_area.textCursor()
-        self.text_area.setTextCursor(cursor)
-        self.text_area.ensureCursorVisible()
         cursor.movePosition(QTextCursor.End)
         cursor.insertText(token)
+        self.text_area.setTextCursor(cursor)
+        self.text_area.ensureCursorVisible()
 
     def on_stream_finished(self, full_reply: str):
         self.messages.append({"role": "assistant", "content": full_reply})
@@ -100,19 +109,70 @@ class MainWindow(QMainWindow):
         self.text_field.clear()
 
         self.messages.append({"role": "user", "content": message})
-        self.thread = QThread(self)
-        self.worker = ChatWorker(self.base_url, list(self.messages))
-        self.worker.moveToThread(self.thread)
+        self.chat_thread = QThread(self)
+        self.worker = ChatWorker(self.base_url, list(self.messages), self.config, model = self.current_model)
+        self.worker.moveToThread(self.chat_thread)
 
-        self.thread.started.connect(self.worker.run)
+        self.chat_thread.started.connect(self.worker.run)
         self.worker.token_received.connect(self.on_token_received)
-        self.worker.finished.connect(self.thread.quit)
+        self.worker.finished.connect(self.chat_thread.quit)
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.finished.connect(self.on_stream_finished)
-        self.thread.finished.connect(self.thread.deleteLater)
+        self.chat_thread.finished.connect(self.chat_thread.deleteLater)
         self.worker.error_occurred.connect(self.on_stream_error)
-        self.worker.error_occurred.connect(self.thread.quit)
+        self.worker.error_occurred.connect(self.chat_thread.quit)
         self.text_area.append(f"Loco> ")
-        self.thread.start()
+        self.chat_thread.start()
+
+    def open_options(self):
+        dialog = OptionsDialog(self.config, self)
+        if dialog.exec():
+            self.config = dialog.get_config()
+
+    def refresh_models(self):
+        self.models_menu.clear()
+        for action in self.model_action_group.actions():
+            self.model_action_group.removeAction(action)
+
+        refresh_action = QAction("Refresh Model List", self)
+        refresh_action.triggered.connect(self.refresh_models)
+        self.models_menu.addAction(refresh_action)
+        self.models_menu.addSeparator()
+
+        try:
+            model_ids = fetch_models(self.base_url)
+        except Exception as exc:
+            err_action = QAction(f"(Failed to load list: {exc})", self)
+            err_action.setEnabled(False)
+            self.models_menu.addAction(err_action)
+            return
+
+        for model_id in model_ids:
+            act = QAction(model_id, self)
+            act.setCheckable(True)
+            act.setChecked(model_id == self.current_model)
+            act.triggered.connect(lambda checked=False, m=model_id: self._on_select_model(m))
+            self.model_action_group.addAction(act)
+            self.models_menu.addAction(act)
+
+    def _on_select_model(self, model_id: str):
+        if model_id == self.current_model:
+            return
+
+        def on_loaded(loaded_id: str):
+            self.current_model = loaded_id
+            self.messages.clear()
+            self.text_area.append(f"\n[Switched model to {loaded_id} — history cleared]")
+
+        def on_fail(err_msg: str):
+            self.model_action_group.setExclusive(False)
+            for act in self.model_action_group.actions():
+                act.setChecked(act.text() == self.current_model)
+            self.model_action_group.setExclusive(True)
+            QMessageBox.warning(self, "Model Load Error", f"Could not load '{model_id}':\n{err_msg}")
+
+        self.switcher = ModelSwitcher(self, self.base_url, model_id, on_loaded, on_fail)
+        self.switcher.start()
+
 
 
