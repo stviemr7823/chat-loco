@@ -38,6 +38,11 @@ class ChatWorker(QObject):
                 self.token_received.emit(kind, text)
             self.finished.emit("".join(parts))
         except Exception as exc:
-            if not self._cancelled:
+            if self._cancelled:
+                # An interrupted HTTP read can raise while stopping. Always
+                # signal completion so the owning QThread can exit.
+                self.finished.emit("".join(parts))
+            else:
                 self.error_occurred.emit(str(exc))
+
 

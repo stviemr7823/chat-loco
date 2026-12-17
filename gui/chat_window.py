@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
     QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox, QDialog, QFormLayout, QDialogButtonBox,
 )
 
-from memory.memory_backend import MemoryBackend, MiniGemmaBackend, ProcessBackend
+from memory.memory_backend import MiniGemmaBackend, ProcessBackend
+from memory.async_backend import MemoryController
 from gui.options import ChatConfig, OptionsDialog
 from gui.memory_dialog import MemorySettingsDialog
 import shlex
@@ -31,7 +32,10 @@ class MainWindow(QMainWindow):
         self.messages: list[dict[str, str]] = []
         self.config = ChatConfig()
         self.current_model: str | None = None
-        self.backend: MemoryBackend | None = None
+        self.backend: MemoryController | None = None
+        self._pending_memory_kind: str | None = None
+        self._closing = False
+        self._waiting_chat = False
         self._memory_actions: dict[str, QAction] = {}
 
         central_widget = QWidget()
@@ -45,8 +49,6 @@ class MainWindow(QMainWindow):
         self.button = QPushButton("Send")
         self.button.clicked.connect(self.send_message)
         self.text_field.returnPressed.connect(self.send_message)
-        self.button = QPushButton("Send")
-        self.button.clicked.connect(self.send_message)
         self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_message)
@@ -83,6 +85,7 @@ class MainWindow(QMainWindow):
         self.refresh_models()
 
         memory_menu = menu.addMenu("&Memory")
+        self.memory_menu = memory_menu
         self.memory_group = QActionGroup(self)
         self.memory_group.setExclusive(True)
         for label, kind in (("Off (plain chat)", "off"), ("Mini Gemma", "mini"),
@@ -95,9 +98,6 @@ class MainWindow(QMainWindow):
             memory_menu.addAction(act)
             self._memory_actions[kind] = act
 
-        full_action = QAction("Full Gemma", self)
-        full_action.setEnabled(False)
-        memory_menu.addAction(full_action)
         memory_menu.addSeparator()
         mini_settings = QAction("Mini Gemma Settings...", self)
         mini_settings.triggered.connect(self.open_memory_settings)
@@ -125,15 +125,21 @@ class MainWindow(QMainWindow):
         self.text_area.ensureCursorVisible()
 
     def on_stream_finished(self, full_reply: str):
+        if self._stopped:
+            # A cancelled reply is incomplete; keep the user turn but do not
+            # store partial assistant text as conversation or memory.
+            self.text_area.append("[stopped]")
+            if not self._closing:
+                self._set_input_enabled(True)
+            return
         if self.backend is not None:
             if full_reply:
                 self.backend.record_reply(full_reply)
+                return  # wait for the memory write before accepting another turn
         elif full_reply:
             self.messages.append({"role": "assistant", "content": full_reply})
         elif self.messages and self.messages[-1]["role"] == "user":
             self.messages.pop()
-        if self._stopped:
-            self.text_area.append("[stopped]")
         self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
@@ -157,21 +163,36 @@ class MainWindow(QMainWindow):
             self.settings.setValue("user_name", self.name)
 
     def closeEvent(self, event):
-        worker = getattr(self, "worker", None)
         thread = getattr(self, "chat_thread", None)
-        if worker is not None and isValid(worker):
-            worker.cancel()
-        if isinstance(thread, QThread) and isValid(thread) and thread.isRunning():
-            thread.quit()
-            thread.wait(3000)
-        if self.backend is not None:
-            self.backend.close()
+        if ((isinstance(thread, QThread) and isValid(thread) and thread.isRunning())
+                or (self.backend is not None and self.backend.thread.isRunning())):
+            event.ignore()
+            self._closing = True
+            self._begin_shutdown()
+            return
         super().closeEvent(event)
+
+    def _begin_shutdown(self):
+        thread = getattr(self, "chat_thread", None)
+        if isinstance(thread, QThread) and isValid(thread) and thread.isRunning():
+            worker = getattr(self, "worker", None)
+            if worker is not None and isValid(worker):
+                worker.cancel()
+            if not self._waiting_chat:
+                self._waiting_chat = True
+                thread.finished.connect(self._begin_shutdown)
+            return
+        if self.backend is not None and self.backend.thread.isRunning():
+            self.backend.shutdown()
+            return
+        self.close()
 
     def _set_input_enabled(self, enabled: bool):
         self.text_field.setEnabled(enabled)
         self.button.setEnabled(enabled)
         self.stop_button.setEnabled(not enabled)
+        self.memory_menu.setEnabled(enabled)
+        self.models_menu.setEnabled(enabled)
         if enabled:
             self.text_field.setFocus()
 
@@ -180,19 +201,27 @@ class MainWindow(QMainWindow):
         if not message:
             return
         if self.backend is not None:
-            try:
-                to_send, evidence = self.backend.prepare(message)
-            except Exception as exc:
-                QMessageBox.warning(self, "Memory Error", str(exc))
-                return
+            self.text_area.append(f"{self.name}> {message}")
+            self.text_field.clear()
+            self._set_input_enabled(False)
+            self.stop_button.setEnabled(False)
+            self.backend.prepare(message)
+            return
         else:
             self.messages.append({"role": "user", "content": message})
             to_send, evidence = list(self.messages), ""
 
         self.text_area.append(f"{self.name}> {message}")
         self.text_field.clear()
-        if self.backend is not None:
-            self._append_note("[memory evidence]\n" + (evidence or "(none)"))
+        self._start_chat(to_send)
+
+    def _on_memory_prepared(self, messages, evidence):
+        if self._closing:
+            return
+        self._append_note("[memory evidence]\n" + (evidence or "(none)"))
+        self._start_chat(messages)
+
+    def _start_chat(self, to_send):
 
         self.chat_thread = QThread(self)
         self.worker = ChatWorker(self.base_url, to_send, self.config, model=self.current_model)
@@ -261,6 +290,8 @@ class MainWindow(QMainWindow):
             self.messages.clear()
             if self.backend is not None:
                 self.backend.new_session()
+                self._set_input_enabled(False)
+                self.stop_button.setEnabled(False)
             self.text_area.append(f"\n[Switched model to {loaded_id} — history cleared]")
 
         def on_fail(err_msg: str):
@@ -281,28 +312,79 @@ class MainWindow(QMainWindow):
         )
 
     def _set_backend(self, kind: str):
+        self._pending_memory_kind = kind
+        self._set_input_enabled(False)
+        self.stop_button.setEnabled(False)
         if self.backend is not None:
-            self.backend.close()
-            self.backend = None
+            self.backend.shutdown()
+            return
+        self._activate_backend(kind)
+
+    def _activate_backend(self, kind: str):
         self.messages.clear()
         if kind == "off":
+            self._pending_memory_kind = None
             self.text_area.append("\n[Memory off — history cleared]")
+            self._set_input_enabled(True)
             return
         try:
             if kind == "mini":
-                self.backend = MiniGemmaBackend(*self._mini_settings())
+                repo, db = self._mini_settings()
+                factory = lambda: MiniGemmaBackend(repo, db)
             else:
                 command = self.settings.value("full_gemma/command", "", type=str).strip()
                 if not command:
                     raise ValueError("No command set. Add a [full_gemma] section with "
                                      "command=... to ChatLoco.conf")
-                self.backend = ProcessBackend(shlex.split(command))
+                argv = shlex.split(command)
+                factory = lambda: ProcessBackend(argv)
+            self.backend = MemoryController(factory, self)
+            self.backend.ready.connect(self._on_memory_ready)
+            self.backend.prepared.connect(self._on_memory_prepared)
+            self.backend.recorded.connect(self._on_memory_recorded)
+            self.backend.session_started.connect(self._on_memory_session_started)
+            self.backend.failed.connect(self._on_memory_failed)
+            self.backend.stopped.connect(self._on_memory_stopped)
+            self.backend.start()
         except Exception as exc:
             QMessageBox.warning(self, "Memory Error", f"Could not start {kind} backend:\n{exc}")
             self._memory_actions["off"].setChecked(True)
+            self._pending_memory_kind = None
             self.text_area.append("\n[Memory off — history cleared]")
-            return
-        self.text_area.append(f"\n[Memory: {self.backend.label} — new session]")
+            self._set_input_enabled(True)
+
+    def _on_memory_ready(self, label: str):
+        self._pending_memory_kind = None
+        self.text_area.append(f"\n[Memory: {label} — new session]")
+        if not self._closing:
+            self._set_input_enabled(True)
+
+    def _on_memory_recorded(self):
+        if not self._closing:
+            self._set_input_enabled(True)
+
+    def _on_memory_session_started(self):
+        if not self._closing:
+            self._set_input_enabled(True)
+
+    def _on_memory_failed(self, operation: str, message: str):
+        if not self._closing:
+            QMessageBox.warning(self, "Memory Error", f"{operation}: {message}")
+        if operation == "open":
+            self._pending_memory_kind = "off"
+            self._memory_actions["off"].setChecked(True)
+        elif operation != "close" and not self._closing:
+            self._set_input_enabled(True)
+
+    def _on_memory_stopped(self):
+        old = self.backend
+        self.backend = None
+        if old is not None:
+            old.deleteLater()
+        if self._closing:
+            self._begin_shutdown()
+        elif self._pending_memory_kind is not None:
+            self._activate_backend(self._pending_memory_kind)
 
     def open_memory_settings(self):
         dialog = MemorySettingsDialog(*self._mini_settings(), parent=self)
@@ -310,14 +392,16 @@ class MainWindow(QMainWindow):
             repo, db = dialog.values()
             self.settings.setValue("mini_gemma/repo", repo)
             self.settings.setValue("mini_gemma/db", db)
-            if isinstance(self.backend, MiniGemmaBackend):
+            if self._memory_actions["mini"].isChecked() and self.backend is not None:
                 self._set_backend("mini")
 
     def new_session(self):
         if self.backend is not None:
             self.backend.new_session()
+            self._set_input_enabled(False)
+            self.stop_button.setEnabled(False)
         self.messages.clear()
-        self.text_area.append("\n[New session" + (" — memory kept]" if self.backend else "]"))
+        self.text_area.append("\n[New session — memory kept]" if self.backend else "\n[New session]")
 
     def _append_note(self, text: str):
         self.text_area.append("")
@@ -328,6 +412,7 @@ class MainWindow(QMainWindow):
         cursor.insertText(text, fmt)
         self.text_area.setTextCursor(cursor)
         self.text_area.setCurrentCharFormat(QTextCharFormat())
+
 
 
 

@@ -1,6 +1,9 @@
 import json
+import os
+import select
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -52,30 +55,54 @@ class MiniGemmaBackend(MemoryBackend):
 class ProcessBackend(MemoryBackend):
     """Speaks protocol v1 (JSON lines) to any subprocess, such as Full Gemma."""
 
-    def __init__(self, command: list[str], cwd: str | None = None):
+    def __init__(self, command: list[str], cwd: str | None = None,
+                 response_timeout: float = 60.0):
+        if response_timeout <= 0:
+            raise ValueError("response_timeout must be positive")
+        self.response_timeout = response_timeout
+        self._closed = False
+        self._read_buffer = b""
         self.proc = subprocess.Popen(
             command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            text=True, encoding="utf-8", bufsize=1,
+            bufsize=0,
         )   # stderr is inherited, so Java stack traces show in your terminal
-        hello = self._call({"op": "hello"})
-        if hello.get("protocol") != 1:
+        try:
+            hello = self._call({"op": "hello"})
+            if hello.get("protocol") != 1:
+                raise RuntimeError(f"Unsupported protocol: {hello.get('protocol')!r}")
+            self.label = hello.get("name", "External")
+        except Exception:
             self.close()
-            raise RuntimeError(f"Unsupported protocol: {hello.get('protocol')!r}")
-        self.label = hello.get("name", "External")
+            raise
 
     def _call(self, request: dict) -> dict:
+        if self._closed or self.proc.poll() is not None:
+            raise RuntimeError("Backend process unavailable")
         try:
-            self.proc.stdin.write(json.dumps(request) + "\n")
+            self.proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
+            deadline = time.monotonic() + self.response_timeout
+            while b"\n" not in self._read_buffer:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.proc.stdout], [], [], remaining)[0]:
+                    self.close()
+                    raise RuntimeError("Backend did not respond within the timeout")
+                chunk = os.read(self.proc.stdout.fileno(), 4096)
+                if not chunk:
+                    raise RuntimeError("Backend process exited")
+                self._read_buffer += chunk
+                if len(self._read_buffer) > 2_000_000:
+                    raise RuntimeError("Backend response exceeded 2 MB")
+            raw, self._read_buffer = self._read_buffer.split(b"\n", 1)
+            line = raw.decode("utf-8")
         except OSError as exc:
             raise RuntimeError(f"Backend process unavailable: {exc}") from exc
-        if not line:
-            raise RuntimeError("Backend process exited")
         try:
             reply = json.loads(line)
         except ValueError:
             raise RuntimeError(f"Backend sent a non-JSON line: {line[:200]!r}")
+        if not isinstance(reply, dict):
+            raise RuntimeError("Backend response must be a JSON object")
         if "error" in reply:
             raise RuntimeError(reply["error"])
         return reply
@@ -91,11 +118,25 @@ class ProcessBackend(MemoryBackend):
         self._call({"op": "new_session"})
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self._call({"op": "close"})
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
+            if self.proc.poll() is None:
+                try:
+                    self.proc.stdin.write(b'{"op":"close"}\n')
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    if self.proc.poll() is None:
+                        self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait()
+        finally:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            if self.proc.stdout:
+                self.proc.stdout.close()
