@@ -125,18 +125,21 @@ class MainWindow(QMainWindow):
         self.text_area.ensureCursorVisible()
 
     def on_stream_finished(self, full_reply: str):
+        if self._stopped:
+            # A cancelled reply is incomplete; keep the user turn but do not
+            # store partial assistant text as conversation or memory.
+            self.text_area.append("[stopped]")
+            if not self._closing:
+                self._set_input_enabled(True)
+            return
         if self.backend is not None:
             if full_reply:
                 self.backend.record_reply(full_reply)
-                if self._stopped:
-                    self.text_area.append("[stopped]")
                 return  # wait for the memory write before accepting another turn
         elif full_reply:
             self.messages.append({"role": "assistant", "content": full_reply})
         elif self.messages and self.messages[-1]["role"] == "user":
             self.messages.pop()
-        if self._stopped:
-            self.text_area.append("[stopped]")
         self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
