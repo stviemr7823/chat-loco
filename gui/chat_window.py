@@ -18,6 +18,7 @@ from memory.async_backend import MemoryController
 from gui.options import ChatConfig, OptionsDialog
 from gui.memory_dialog import MemorySettingsDialog
 import shlex
+from time import monotonic
 from api_models import SUPPORTED, build, load_entries
 
 
@@ -41,6 +42,9 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._waiting_chat = False
         self._memory_actions: dict[str, QAction] = {}
+        self.log_view = LogView(self)
+        self._memory_prepare_started: float | None = None
+        self._memory_record_started: float | None = None
 
         central_widget = QWidget()
         main_layout = QVBoxLayout(central_widget)
@@ -123,8 +127,8 @@ class MainWindow(QMainWindow):
         cursor.movePosition(QTextCursor.End)
         fmt = QTextCharFormat()
         if kind == "stats":
-            fmt.setForeground(QColor("gray"))
-            token = "\n" + token
+            self._log("Model statistics", token)
+            return
         elif kind == "reasoning":
             fmt.setForeground(QColor("gray"))
             fmt.setFontItalic(True)
@@ -138,13 +142,16 @@ class MainWindow(QMainWindow):
 
     def on_stream_finished(self, full_reply: str):
         if self._stopped:
+            self._log("Assistant (stopped)", full_reply)
             # The user turn remains, but the interrupted assistant text is incomplete.
             self.text_area.append("[stopped]")
             if not self._closing:
                 self._set_input_enabled(True)
             return
+        self._log("Assistant", full_reply)
         if self.backend is not None:
             if full_reply:
+                self._memory_record_started = monotonic()
                 self.backend.record_reply(full_reply)
                 return  # wait for the memory write before accepting another turn
         elif full_reply:
@@ -155,6 +162,7 @@ class MainWindow(QMainWindow):
             self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
+        self._log("Model error", message)
         self.text_area.append(f"[Error: {message}]")
         if self.backend is None and self.messages and self.messages[-1]["role"] == "user":
             self.messages.pop()
@@ -214,11 +222,13 @@ class MainWindow(QMainWindow):
         message = self.text_field.text().strip()
         if not message:
             return
+        self._log(self.name, message)
         if self.backend is not None:
             self.text_area.append(f"{self.name}> {message}")
             self.text_field.clear()
             self._set_input_enabled(False)
             self.stop_button.setEnabled(False)
+            self._memory_prepare_started = monotonic()
             self.backend.prepare(message)
             return
         else:
@@ -232,7 +242,11 @@ class MainWindow(QMainWindow):
     def _on_memory_prepared(self, messages, evidence):
         if self._closing:
             return
-        self._append_note("[memory evidence]\n" + (evidence or "(none)"))
+        elapsed = (monotonic() - self._memory_prepare_started) if self._memory_prepare_started is not None else None
+        self._memory_prepare_started = None
+        duration = f" in {elapsed:.3f}s" if elapsed is not None else ""
+        self._log("Memory prepare", f"{len(messages)} model messages; {len(evidence)} evidence characters{duration}")
+        self._log("Memory evidence", evidence or "(none)")
         self._start_chat(messages)
 
     def _start_chat(self, to_send):
@@ -271,8 +285,12 @@ class MainWindow(QMainWindow):
             self.config = dialog.get_config()
 
     def open_log(self):
-        log_view = LogView(self)
-        log_view.show()
+        self.log_view.show()
+        self.log_view.raise_()
+        self.log_view.activateWindow()
+
+    def _log(self, label: str, text: str):
+        self.log_view.append_entry(label, text)
 
     def refresh_models(self):
         self.models_menu.clear()
@@ -334,6 +352,7 @@ class MainWindow(QMainWindow):
         )
 
     def _set_backend(self, kind: str):
+        self._log("Memory", f"Switch requested: {kind}")
         self._pending_memory_kind = kind
         self._set_input_enabled(False)
         self.stop_button.setEnabled(False)
@@ -346,6 +365,7 @@ class MainWindow(QMainWindow):
         self.messages.clear()
         if kind == "off":
             self._pending_memory_kind = None
+            self._log("Memory", "Off; chat history cleared")
             self.text_area.append("\n[Memory off — history cleared]")
             self._set_input_enabled(True)
             return
@@ -369,6 +389,7 @@ class MainWindow(QMainWindow):
             self.backend.stopped.connect(self._on_memory_stopped)
             self.backend.start()
         except Exception as exc:
+            self._log("Memory error", f"activate {kind}: {exc}")
             QMessageBox.warning(self, "Memory Error", f"Could not start {kind} backend:\n{exc}")
             self._memory_actions["off"].setChecked(True)
             self._pending_memory_kind = None
@@ -377,19 +398,27 @@ class MainWindow(QMainWindow):
 
     def _on_memory_ready(self, label: str):
         self._pending_memory_kind = None
+        self._log("Memory", f"{label} ready; new session")
         self.text_area.append(f"\n[Memory: {label} — new session]")
         if not self._closing:
             self._set_input_enabled(True)
 
     def _on_memory_recorded(self):
+        elapsed = (monotonic() - self._memory_record_started) if self._memory_record_started is not None else None
+        self._memory_record_started = None
+        self._log("Memory record", f"Assistant response recorded{f' in {elapsed:.3f}s' if elapsed is not None else ''}")
         if not self._closing:
             self._set_input_enabled(True)
 
     def _on_memory_session_started(self):
+        self._log("Memory", "New session started")
         if not self._closing:
             self._set_input_enabled(True)
 
     def _on_memory_failed(self, operation: str, message: str):
+        self._memory_prepare_started = None
+        self._memory_record_started = None
+        self._log("Memory error", f"{operation}: {message}")
         if not self._closing:
             QMessageBox.warning(self, "Memory Error", f"{operation}: {message}")
         if operation == "open":
@@ -399,6 +428,7 @@ class MainWindow(QMainWindow):
             self._set_input_enabled(True)
 
     def _on_memory_stopped(self):
+        self._log("Memory", "Backend stopped")
         old = self.backend
         self.backend = None
         if old is not None:
@@ -418,22 +448,13 @@ class MainWindow(QMainWindow):
                 self._set_backend("mini")
 
     def new_session(self):
+        self._log("Session", "New session requested")
         if self.backend is not None:
             self.backend.new_session()
             self._set_input_enabled(False)
             self.stop_button.setEnabled(False)
         self.messages.clear()
         self.text_area.append("\n[New session — memory kept]" if self.backend else "\n[New session]")
-
-    def _append_note(self, text: str):
-        self.text_area.append("")
-        cursor = self.text_area.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor("gray"))
-        cursor.insertText(text, fmt)
-        self.text_area.setTextCursor(cursor)
-        self.text_area.setCurrentCharFormat(QTextCharFormat())
 
     def refresh_api_menu(self):
         self.api_menu.clear()
