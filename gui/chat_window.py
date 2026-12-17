@@ -1,5 +1,6 @@
 
 from client import fetch_models
+from gui.log_view import LogView
 from model_switcher import ModelSwitcher
 from shiboken6 import isValid
 
@@ -85,6 +86,10 @@ class MainWindow(QMainWindow):
         self.api_group = QActionGroup(self)
         self.api_group.setExclusive(True)
         self.refresh_api_menu()
+        log_action = QAction("View Log", self)
+        log_action.triggered.connect(self.open_log)
+        options_menu.addAction(log_action)
+
 
         self.models_menu = menu.addMenu("&Models")
         self.model_action_group = QActionGroup(self)
@@ -265,6 +270,10 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self.config = dialog.get_config()
 
+    def open_log(self):
+        log_view = LogView(self)
+        log_view.show()
+
     def refresh_models(self):
         self.models_menu.clear()
         for action in self.model_action_group.actions():
@@ -317,7 +326,7 @@ class MainWindow(QMainWindow):
         self.switcher = ModelSwitcher(self, self.base_url, model_id, on_loaded, on_fail)
         self.switcher.start()
 
-    def _mini_settings(self) -> tuple[str, str]:
+    def _mini_settings(self) -> tuple[object, object]:
         return (
             self.settings.value("mini_gemma/repo", "~/PycharmProjects/mini-gemma", type=str),
             self.settings.value("mini_gemma/db",
