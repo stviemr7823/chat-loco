@@ -16,9 +16,10 @@ from PySide6.QtWidgets import (
 from memory.memory_backend import MiniGemmaBackend, ProcessBackend
 from memory.async_backend import MemoryController
 from gui.options import ChatConfig, OptionsDialog
-from gui.memory_dialog import MemorySettingsDialog
+from gui.memory_dialog import FullGemmaSettingsDialog, MemorySettingsDialog
 import shlex
 from time import monotonic
+from pathlib import Path
 from api_models import SUPPORTED, build, load_entries
 
 
@@ -119,6 +120,9 @@ class MainWindow(QMainWindow):
         mini_settings = QAction("Mini Gemma Settings...", self)
         mini_settings.triggered.connect(self.open_memory_settings)
         memory_menu.addAction(mini_settings)
+        full_settings = QAction("Full Gemma Settings...", self)
+        full_settings.triggered.connect(self.open_full_gemma_settings)
+        memory_menu.addAction(full_settings)
         new_session_action = QAction("New Session", self)
         new_session_action.triggered.connect(self.new_session)
         memory_menu.addAction(new_session_action)
@@ -382,10 +386,15 @@ class MainWindow(QMainWindow):
             else:
                 command = self.settings.value("full_gemma/command", "", type=str).strip()
                 if not command:
-                    raise ValueError("No command set. Add a [full_gemma] section with "
-                                     "command=... to ChatLoco.conf")
+                    raise ValueError("Set the adapter command in Memory → Full Gemma Settings")
                 argv = shlex.split(command)
-                factory = lambda: ProcessBackend(argv)
+                cwd = self.settings.value("full_gemma/cwd", "", type=str).strip()
+                if cwd:
+                    cwd = str(Path(cwd).expanduser())
+                    if not Path(cwd).is_dir():
+                        raise ValueError(f"Working directory does not exist: {cwd}")
+                timeout = self.settings.value("full_gemma/timeout", 60, type=int)
+                factory = lambda: ProcessBackend(argv, cwd=cwd or None, response_timeout=timeout)
             self.backend = MemoryController(factory, self)
             self.backend.ready.connect(self._on_memory_ready)
             self.backend.prepared.connect(self._on_memory_prepared)
@@ -452,6 +461,21 @@ class MainWindow(QMainWindow):
             self.settings.setValue("mini_gemma/db", db)
             if self._memory_actions["mini"].isChecked() and self.backend is not None:
                 self._set_backend("mini")
+
+    def open_full_gemma_settings(self):
+        dialog = FullGemmaSettingsDialog(
+            self.settings.value("full_gemma/command", "", type=str),
+            self.settings.value("full_gemma/cwd", "", type=str),
+            self.settings.value("full_gemma/timeout", 60, type=int),
+            parent=self,
+        )
+        if dialog.exec():
+            command, cwd, timeout = dialog.values()
+            self.settings.setValue("full_gemma/command", command)
+            self.settings.setValue("full_gemma/cwd", cwd)
+            self.settings.setValue("full_gemma/timeout", timeout)
+            if self._memory_actions["full"].isChecked() and self.backend is not None:
+                self._set_backend("full")
 
     def new_session(self):
         self._log("Session", "New session requested")
