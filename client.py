@@ -36,29 +36,37 @@ def stream_chat(
     config: ChatConfig,
     model: str | None = None,
     should_stop: Callable[[], bool] | None = None,
+    api=None,                                   # an api_models.ApiModel, or None for local
 ):
-    url = f"{base_url.rstrip('/')}/v1/chat/completions"
-    payload = {
-        "messages": messages,
-        "stream": True,
-        "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
-    }
-    if model:
-        payload["model"] = model
-    if config.thinking is not None:
-        payload["chat_template_kwargs"] = {"enable_thinking": config.thinking}
+    headers = {"Content-Type": "application/json"}
+    if api is not None:
+        url = api.url
+        payload = {"model": api.model, "messages": messages, "stream": True, **api.params}
+        headers.update(api.headers)
+        timeout = api.timeout
+    else:
+        url = f"{base_url.rstrip('/')}/v1/chat/completions"
+        payload = {
+            "messages": messages,
+            "stream": True,
+            "temperature": config.temperature,
+            "max_tokens": config.max_tokens,
+        }
+        if model:
+            payload["model"] = model
+        if config.thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": config.thinking}
+        timeout = config.timeout or None
 
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:       # APIs explain failures in the body
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
 
-    timeout = config.timeout or None  # 0 -> no limit
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with resp:
         for raw_line in resp:
             if should_stop is not None and should_stop():
                 return

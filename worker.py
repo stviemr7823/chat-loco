@@ -8,13 +8,15 @@ class ChatWorker(QObject):
     finished = Signal(str)
     error_occurred = Signal(str)
 
-    def __init__(self, base_url: str, messages: list[dict[str, str]], config: ChatConfig, model: str | None = None):
+    def __init__(self, base_url: str, messages: list[dict[str, str]],
+                 config: ChatConfig, model: str | None = None, api = None):
         super().__init__()
         self.base_url = base_url
         self.messages = messages
         self._cancelled = False
         self.model = model
         self.config = config
+        self.api = api
 
     def cancel(self):
         self._cancelled = True
@@ -28,6 +30,7 @@ class ChatWorker(QObject):
                     self.config,
                     self.model,
                     should_stop=lambda: self._cancelled,
+                    api=self.api,
             ):
                 if self._cancelled:
                     break
