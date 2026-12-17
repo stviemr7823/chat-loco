@@ -45,6 +45,7 @@ class MainWindow(QMainWindow):
         self.log_view = LogView(self)
         self._memory_prepare_started: float | None = None
         self._memory_record_started: float | None = None
+        self._visible_reply_parts: list[str] = []
 
         central_widget = QWidget()
         main_layout = QVBoxLayout(central_widget)
@@ -123,6 +124,8 @@ class MainWindow(QMainWindow):
         memory_menu.addAction(new_session_action)
 
     def on_token_received(self, kind: str, token: str):
+        if kind == "content":
+            self._visible_reply_parts.append(token)
         cursor = self.text_area.textCursor()
         cursor.movePosition(QTextCursor.End)
         fmt = QTextCharFormat()
@@ -162,6 +165,8 @@ class MainWindow(QMainWindow):
             self._set_input_enabled(True)
 
     def on_stream_error(self, message: str):
+        if self._visible_reply_parts:
+            self._log("Assistant (incomplete)", "".join(self._visible_reply_parts))
         self._log("Model error", message)
         self.text_area.append(f"[Error: {message}]")
         if self.backend is None and self.messages and self.messages[-1]["role"] == "user":
@@ -267,6 +272,7 @@ class MainWindow(QMainWindow):
         self.worker.error_occurred.connect(self.chat_thread.quit)
         self._last_kind = None
         self._stopped = False
+        self._visible_reply_parts = []
         label = (self.api_model.label if self.api_model else self.current_model or "Loco")[:16]
         self.text_area.append(f"{label}> ")
         self._set_input_enabled(False)
