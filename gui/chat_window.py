@@ -1,4 +1,4 @@
-
+import telemetry
 from client import fetch_models
 from gui.log_view import LogView
 from model_switcher import ModelSwitcher
@@ -21,6 +21,7 @@ import shlex
 from time import monotonic
 from pathlib import Path
 from api_models import SUPPORTED, build, load_entries
+from gui.telemetry_panel import TelemetryPanel
 
 
 
@@ -30,9 +31,9 @@ class MainWindow(QMainWindow):
 
         self.base_url = "http://127.0.0.1:9931"
         self.setWindowTitle("ChatLoco")
-        self.resize(640, 480)
+        self.resize(820, 520)
         self.settings = QSettings()
-        self.name = self.settings.value("user_name", "User", type=str)
+        self.name = str(self.settings.value("user_name", "User", type=str))
         self.messages: list[dict[str, str]] = []
         self.config = ChatConfig()
         self.current_model: str | None = None
@@ -54,6 +55,7 @@ class MainWindow(QMainWindow):
         self.text_area = QTextEdit()
         self.text_area.setPlaceholderText("Multi-line text area...")
         self.text_area.setReadOnly(True)
+        self.telemetry_panel = TelemetryPanel()
         self.text_field = QLineEdit()
         self.text_field.setPlaceholderText("Single-line text field...")
         self.button = QPushButton("Send")
@@ -68,7 +70,11 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(self.button)
         bottom_row.addWidget(self.stop_button)
 
-        main_layout.addWidget(self.text_area)
+        middle_layout = QHBoxLayout()
+        middle_layout.addWidget(self.telemetry_panel)
+        middle_layout.addWidget(self.text_area)
+
+        main_layout.addLayout(middle_layout)
         main_layout.addLayout(bottom_row)
 
         self.setCentralWidget(central_widget)
@@ -200,6 +206,7 @@ class MainWindow(QMainWindow):
             self._closing = True
             self._begin_shutdown()
             return
+        telemetry.stop()
         super().closeEvent(event)
 
     def _begin_shutdown(self):
