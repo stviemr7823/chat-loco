@@ -5,8 +5,9 @@ and the final reply. Chat Loco supplies each model call with the currently
 selected local or API model. Intermediate model text stays out of the chat
 display because it may contain a memory packet or another internal step.
 
-Build Gemma and its dependencies first. Configure the `full_gemma/command`
-QSettings value in ChatLoco.conf with an argv command such as:
+Build Gemma and its dependencies first. Start this checkout with
+`python main.py`, then choose **Memory → Full Gemma Settings...** and enter
+an argv command such as:
 
 ```text
 java -cp /path/to/gemma/gemma-cli/target/classes:/path/to/gemma/gemma-cli/target/lib/* io.github.stviemr7823.gemma.cli.GemmaCli chat-loco --root /path/to/gemma-world --topic chatloco
