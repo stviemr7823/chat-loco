@@ -10,13 +10,15 @@ from collections.abc import Callable
 
 
 class GemmaBackend:
-    def __init__(self, command: list[str], timeout: float = 180.0):
+    def __init__(self, command: list[str], timeout: float = 180.0,
+                 cwd: str | None = None):
         self.timeout = timeout
         self._buffer = b""
         self._closed = False
         self._model = None
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     bufsize=0)  # Gemma diagnostics inherit stderr
+        self.proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, bufsize=0)
+        # Gemma diagnostics inherit stderr.
         try:
             hello = self._exchange({"op": "hello"}, lambda _: "")
             if hello.get("op") != "hello" or hello.get("protocol") != 2:
