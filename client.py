@@ -37,6 +37,7 @@ def stream_chat(
     model: str | None = None,
     should_stop: Callable[[], bool] | None = None,
     api=None,                                   # an api_models.ApiModel, or None for local
+    on_request: Callable[[dict], None] | None = None,
 ):
     headers = {"Content-Type": "application/json"}
     if api is not None:
@@ -59,6 +60,8 @@ def stream_chat(
         timeout = config.timeout or None
 
     body = json.dumps(payload).encode("utf-8")
+    if on_request is not None:
+        on_request(payload)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
