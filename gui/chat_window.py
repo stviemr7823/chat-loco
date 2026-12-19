@@ -13,8 +13,9 @@ from PySide6.QtWidgets import (
     QTextEdit, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QMessageBox, QDialog, QFormLayout, QDialogButtonBox,
 )
 
-from memory.memory_backend import MiniGemmaBackend, ProcessBackend
+from memory.memory_backend import MiniGemmaBackend
 from memory.async_backend import MemoryController
+from memory.gemma_controller import GemmaController
 from gui.options import ChatConfig, OptionsDialog
 from gui.memory_dialog import MemorySettingsDialog
 import shlex
@@ -38,6 +39,7 @@ class MainWindow(QMainWindow):
         self.api_model = None
         self._api_actions: dict[str, QAction] = {}
         self.backend: MemoryController | None = None
+        self.gemma: GemmaController | None = None
         self._pending_memory_kind: str | None = None
         self._closing = False
         self._waiting_chat = False
@@ -191,7 +193,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         thread = getattr(self, "chat_thread", None)
         if ((isinstance(thread, QThread) and isValid(thread) and thread.isRunning())
-                or (self.backend is not None and self.backend.thread.isRunning())):
+                or (self.backend is not None and self.backend.thread.isRunning())
+                or (self.gemma is not None and self.gemma.thread.isRunning())):
             event.ignore()
             self._closing = True
             self._begin_shutdown()
@@ -211,6 +214,9 @@ class MainWindow(QMainWindow):
         if self.backend is not None and self.backend.thread.isRunning():
             self.backend.shutdown()
             return
+        if self.gemma is not None and self.gemma.thread.isRunning():
+            self.gemma.shutdown()
+            return
         self.close()
 
     def _set_input_enabled(self, enabled: bool):
@@ -228,6 +234,13 @@ class MainWindow(QMainWindow):
         if not message:
             return
         self._log(self.name, message)
+        if self.gemma is not None:
+            self.text_area.append(f"{self.name}> {message}")
+            self.text_field.clear()
+            self._set_input_enabled(False)
+            self.stop_button.setEnabled(False)
+            self.gemma.turn(message)
+            return
         if self.backend is not None:
             self.text_area.append(f"{self.name}> {message}")
             self.text_field.clear()
@@ -337,6 +350,10 @@ class MainWindow(QMainWindow):
                 self.backend.new_session()
                 self._set_input_enabled(False)
                 self.stop_button.setEnabled(False)
+            if self.gemma is not None:
+                self.gemma.set_model(self.config, self.current_model, self.api_model)
+                self._set_input_enabled(False)
+                self.stop_button.setEnabled(False)
             self.text_area.append(f"\n[Switched model to {loaded_id} — history cleared]")
 
         def on_fail(err_msg: str):
@@ -362,6 +379,9 @@ class MainWindow(QMainWindow):
         self._pending_memory_kind = kind
         self._set_input_enabled(False)
         self.stop_button.setEnabled(False)
+        if self.gemma is not None:
+            self.gemma.shutdown()
+            return
         if self.backend is not None:
             self.backend.shutdown()
             return
@@ -379,13 +399,23 @@ class MainWindow(QMainWindow):
             if kind == "mini":
                 repo, db = self._mini_settings()
                 factory = lambda: MiniGemmaBackend(repo, db)
-            else:
+            elif kind == "full":
                 command = self.settings.value("full_gemma/command", "", type=str).strip()
                 if not command:
                     raise ValueError("No command set. Add a [full_gemma] section with "
-                                     "command=... to ChatLoco.conf")
+                                     "command=... to ChatLoco.conf (Gemma chat-loco runner)")
                 argv = shlex.split(command)
-                factory = lambda: ProcessBackend(argv)
+                self.gemma = GemmaController(argv, self.base_url, self.config,
+                                             self.current_model, self.api_model, self)
+                self.gemma.ready.connect(lambda: self._on_memory_ready("Gemma"))
+                self.gemma.answered.connect(self._on_gemma_answered)
+                self.gemma.session_started.connect(self._on_memory_session_started)
+                self.gemma.failed.connect(self._on_memory_failed)
+                self.gemma.stopped.connect(self._on_gemma_stopped)
+                self.gemma.start()
+                return
+            else:
+                raise ValueError(f"Unknown memory backend: {kind}")
             self.backend = MemoryController(factory, self)
             self.backend.ready.connect(self._on_memory_ready)
             self.backend.prepared.connect(self._on_memory_prepared)
@@ -444,6 +474,24 @@ class MainWindow(QMainWindow):
         elif self._pending_memory_kind is not None:
             self._activate_backend(self._pending_memory_kind)
 
+    def _on_gemma_answered(self, result):
+        reply = result["reply"]
+        self.text_area.append(f"Gemma> {reply}")
+        self._log("Gemma", reply)
+        self._log("Gemma report", result.get("report", ""))
+        if not self._closing:
+            self._set_input_enabled(True)
+
+    def _on_gemma_stopped(self):
+        old = self.gemma
+        self.gemma = None
+        if old is not None:
+            old.deleteLater()
+        if self._closing:
+            self._begin_shutdown()
+        elif self._pending_memory_kind is not None:
+            self._activate_backend(self._pending_memory_kind)
+
     def open_memory_settings(self):
         dialog = MemorySettingsDialog(*self._mini_settings(), parent=self)
         if dialog.exec():
@@ -459,8 +507,12 @@ class MainWindow(QMainWindow):
             self.backend.new_session()
             self._set_input_enabled(False)
             self.stop_button.setEnabled(False)
+        if self.gemma is not None:
+            self.gemma.new_session()
+            self._set_input_enabled(False)
+            self.stop_button.setEnabled(False)
         self.messages.clear()
-        self.text_area.append("\n[New session — memory kept]" if self.backend else "\n[New session]")
+        self.text_area.append("\n[New session — memory kept]" if self.backend or self.gemma else "\n[New session]")
 
     def refresh_api_menu(self):
         self.api_menu.clear()
@@ -530,6 +582,10 @@ class MainWindow(QMainWindow):
         self.messages.clear()
         if self.backend is not None:
             self.backend.new_session()
+            self._set_input_enabled(False)
+            self.stop_button.setEnabled(False)
+        if self.gemma is not None:
+            self.gemma.set_model(self.config, self.current_model, self.api_model)
             self._set_input_enabled(False)
             self.stop_button.setEnabled(False)
         self.text_area.append("\n" + note)
