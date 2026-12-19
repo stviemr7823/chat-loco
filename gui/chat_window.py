@@ -426,6 +426,8 @@ class MainWindow(QMainWindow):
                                              self.current_model, self.api_model, self)
                 self.gemma.ready.connect(lambda: self._on_memory_ready("Gemma"))
                 self.gemma.answered.connect(self._on_gemma_answered)
+                self.gemma.model_exchange.connect(
+                    lambda kind, content: self._log(f"Gemma model {kind}", content))
                 self.gemma.session_started.connect(self._on_memory_session_started)
                 self.gemma.failed.connect(self._on_memory_failed)
                 self.gemma.stopped.connect(self._on_gemma_stopped)
