@@ -26,8 +26,14 @@ Log window. The Stop button stays disabled during a Gemma turn until Java and
 Chat Loco have a defined cancellation contract. A model failure may be
 handled by Java as a fallback reply; the report is the record of that turn.
 
+The Log window and session log record each Full Gemma model request with the
+same JSON payload handed to the HTTP client, including the Java system prompt
+and memory evidence, and record each model result or error. Requests and
+results have matching call numbers. Authorization headers are never logged.
+The log may contain private user and memory text; share it selectively.
+
 Protocol tests run without Qt:
 
 ```text
-python -m unittest discover -s tests -p test_gemma_process.py -v
+python -m unittest discover -s tests -p 'test_gemma*.py' -v
 ```
