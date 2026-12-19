@@ -1,6 +1,8 @@
 
+import telemetry
 from client import fetch_models
 from gui.log_view import LogView
+from logger import Logger
 from model_switcher import ModelSwitcher
 from shiboken6 import isValid
 
@@ -20,7 +22,7 @@ from gui.memory_dialog import MemorySettingsDialog
 import shlex
 from time import monotonic
 from api_models import SUPPORTED, build, load_entries
-
+from gui.telemetry_panel import TelemetryPanel
 
 
 class MainWindow(QMainWindow):
@@ -29,9 +31,9 @@ class MainWindow(QMainWindow):
 
         self.base_url = "http://127.0.0.1:9931"
         self.setWindowTitle("ChatLoco")
-        self.resize(640, 480)
+        self.resize(820, 520)
         self.settings = QSettings()
-        self.name = self.settings.value("user_name", "User", type=str)
+        self.name = str(self.settings.value("user_name", "User", type=str))
         self.messages: list[dict[str, str]] = []
         self.config = ChatConfig()
         self.current_model: str | None = None
@@ -53,6 +55,7 @@ class MainWindow(QMainWindow):
         self.text_area = QTextEdit()
         self.text_area.setPlaceholderText("Multi-line text area...")
         self.text_area.setReadOnly(True)
+        self.telemetry_panel = TelemetryPanel()
         self.text_field = QLineEdit()
         self.text_field.setPlaceholderText("Single-line text field...")
         self.button = QPushButton("Send")
@@ -67,7 +70,11 @@ class MainWindow(QMainWindow):
         bottom_row.addWidget(self.button)
         bottom_row.addWidget(self.stop_button)
 
-        main_layout.addWidget(self.text_area)
+        middle_layout = QHBoxLayout()
+        middle_layout.addWidget(self.telemetry_panel)
+        middle_layout.addWidget(self.text_area)
+
+        main_layout.addLayout(middle_layout)
         main_layout.addLayout(bottom_row)
 
         self.setCentralWidget(central_widget)
@@ -122,6 +129,8 @@ class MainWindow(QMainWindow):
         new_session_action = QAction("New Session", self)
         new_session_action.triggered.connect(self.new_session)
         memory_menu.addAction(new_session_action)
+        self.logger = Logger()
+        self.logger.open()
 
     def on_token_received(self, kind: str, token: str):
         if kind == "content":
@@ -145,13 +154,16 @@ class MainWindow(QMainWindow):
 
     def on_stream_finished(self, full_reply: str):
         if self._stopped:
-            self._log("Assistant (stopped)", full_reply)
+            self._log("Assistant:(stopped)", full_reply)
             # The user turn remains, but the interrupted assistant text is incomplete.
             self.text_area.append("[stopped]")
             if not self._closing:
                 self._set_input_enabled(True)
             return
-        self._log("Assistant", full_reply)
+        if self.current_model:
+            self._log(self.current_model[:16], full_reply)
+        else:
+            self._log("Assistant", full_reply)
         if self.backend is not None:
             if full_reply:
                 self._memory_record_started = monotonic()
@@ -166,7 +178,10 @@ class MainWindow(QMainWindow):
 
     def on_stream_error(self, message: str):
         if self._visible_reply_parts:
-            self._log("Assistant (incomplete)", "".join(self._visible_reply_parts))
+            if self.current_model:
+                self._log(f"{self.current_model[:16]} (incomplete)", "".join(self._visible_reply_parts))
+            else:
+                self._log("Assistant: (incomplete)", "".join(self._visible_reply_parts))
         self._log("Model error", message)
         self.text_area.append(f"[Error: {message}]")
         if self.backend is None and self.messages and self.messages[-1]["role"] == "user":
@@ -196,6 +211,8 @@ class MainWindow(QMainWindow):
             self._closing = True
             self._begin_shutdown()
             return
+        telemetry.stop()
+        self.logger.close()
         super().closeEvent(event)
 
     def _begin_shutdown(self):
@@ -256,6 +273,7 @@ class MainWindow(QMainWindow):
 
     def _start_chat(self, to_send):
 
+        self._log("SENT", str(to_send))
         self.chat_thread = QThread(self)
         self.worker = ChatWorker(self.base_url, to_send, self.config,
                                  model=self.current_model, api=self.api_model)
@@ -296,6 +314,8 @@ class MainWindow(QMainWindow):
         self.log_view.activateWindow()
 
     def _log(self, label: str, text: str):
+        if not self.logger.write(label, text):
+            pass
         self.log_view.append_entry(label, text)
 
     def refresh_models(self):
