@@ -1,6 +1,8 @@
+
 import telemetry
 from client import fetch_models
 from gui.log_view import LogView
+from logger import Logger
 from model_switcher import ModelSwitcher
 from shiboken6 import isValid
 
@@ -22,7 +24,6 @@ from time import monotonic
 from pathlib import Path
 from api_models import SUPPORTED, build, load_entries
 from gui.telemetry_panel import TelemetryPanel
-
 
 
 class MainWindow(QMainWindow):
@@ -64,6 +65,7 @@ class MainWindow(QMainWindow):
         self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_message)
+        self.logger = Logger()
 
         bottom_row = QHBoxLayout()
         bottom_row.addWidget(self.text_field, 1)
@@ -132,6 +134,8 @@ class MainWindow(QMainWindow):
         new_session_action = QAction("New Session", self)
         new_session_action.triggered.connect(self.new_session)
         memory_menu.addAction(new_session_action)
+        self.logger = Logger()
+        self.logger.open()
 
     def on_token_received(self, kind: str, token: str):
         if kind == "content":
@@ -155,13 +159,16 @@ class MainWindow(QMainWindow):
 
     def on_stream_finished(self, full_reply: str):
         if self._stopped:
-            self._log("Assistant (stopped)", full_reply)
+            self._log("Assistant:(stopped)", full_reply)
             # The user turn remains, but the interrupted assistant text is incomplete.
             self.text_area.append("[stopped]")
             if not self._closing:
                 self._set_input_enabled(True)
             return
-        self._log("Assistant", full_reply)
+        if self.current_model:
+            self._log(self.current_model[:16], full_reply)
+        else:
+            self._log("Assistant", full_reply)
         if self.backend is not None:
             if full_reply:
                 self._memory_record_started = monotonic()
@@ -176,7 +183,10 @@ class MainWindow(QMainWindow):
 
     def on_stream_error(self, message: str):
         if self._visible_reply_parts:
-            self._log("Assistant (incomplete)", "".join(self._visible_reply_parts))
+            if self.current_model:
+                self._log(f"{self.current_model[:16]: } (incomplete)", "".join(self._visible_reply_parts))
+            else:
+                self._log("Assistant: (incomplete)", "".join(self._visible_reply_parts))
         self._log("Model error", message)
         self.text_area.append(f"[Error: {message}]")
         if self.backend is None and self.messages and self.messages[-1]["role"] == "user":
@@ -206,7 +216,6 @@ class MainWindow(QMainWindow):
             self._closing = True
             self._begin_shutdown()
             return
-        telemetry.stop()
         super().closeEvent(event)
 
     def _begin_shutdown(self):
@@ -222,6 +231,8 @@ class MainWindow(QMainWindow):
         if self.backend is not None and self.backend.thread.isRunning():
             self.backend.shutdown()
             return
+        telemetry.stop()
+        self.logger.close()
         self.close()
 
     def _set_input_enabled(self, enabled: bool):
@@ -267,6 +278,7 @@ class MainWindow(QMainWindow):
 
     def _start_chat(self, to_send):
 
+        self._log("SENT", str(to_send))
         self.chat_thread = QThread(self)
         self.worker = ChatWorker(self.base_url, to_send, self.config,
                                  model=self.current_model, api=self.api_model)
@@ -307,6 +319,8 @@ class MainWindow(QMainWindow):
         self.log_view.activateWindow()
 
     def _log(self, label: str, text: str):
+        if not self.logger.write(label, text):
+            pass
         self.log_view.append_entry(label, text)
 
     def refresh_models(self):
