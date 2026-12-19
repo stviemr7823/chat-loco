@@ -17,7 +17,7 @@ from memory.memory_backend import MiniGemmaBackend
 from memory.async_backend import MemoryController
 from memory.gemma_controller import GemmaController
 from gui.options import ChatConfig, OptionsDialog
-from gui.memory_dialog import MemorySettingsDialog
+from gui.memory_dialog import MemorySettingsDialog, FullGemmaSettingsDialog
 import shlex
 from time import monotonic
 from api_models import SUPPORTED, build, load_entries
@@ -407,7 +407,10 @@ class MainWindow(QMainWindow):
                 if not command:
                     raise ValueError("Set the Java runner in Memory → Full Gemma Settings...")
                 argv = shlex.split(command)
-                self.gemma = GemmaController(argv, self.base_url, self.config,
+                cwd = self.settings.value("full_gemma/cwd", "", type=str).strip()
+                timeout = self.settings.value("full_gemma/timeout", 180, type=int)
+                self.gemma = GemmaController(argv, cwd or None, timeout,
+                                             self.base_url, self.config,
                                              self.current_model, self.api_model, self)
                 self.gemma.ready.connect(lambda: self._on_memory_ready("Gemma"))
                 self.gemma.answered.connect(self._on_gemma_answered)
@@ -504,22 +507,20 @@ class MainWindow(QMainWindow):
                 self._set_backend("mini")
 
     def open_full_gemma_settings(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Full Gemma Settings")
-        form = QFormLayout(dialog)
-        command = QLineEdit(self.settings.value("full_gemma/command", "", type=str))
-        command.setPlaceholderText("java -cp ... GemmaCli chat-loco --root ...")
-        form.addRow("Java runner command:", command)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
+        dialog = FullGemmaSettingsDialog(
+            self.settings.value("full_gemma/command", "", type=str),
+            self.settings.value("full_gemma/cwd", "", type=str),
+            self.settings.value("full_gemma/timeout", 180, type=int),
+            self,
+        )
         if dialog.exec():
-            value = command.text().strip()
-            if not value:
+            command, cwd, timeout = dialog.values()
+            if not command:
                 QMessageBox.warning(self, "Full Gemma", "Enter the Java runner command.")
                 return
-            self.settings.setValue("full_gemma/command", value)
+            self.settings.setValue("full_gemma/command", command)
+            self.settings.setValue("full_gemma/cwd", cwd)
+            self.settings.setValue("full_gemma/timeout", timeout)
             if self._memory_actions["full"].isChecked() and self.gemma is not None:
                 self._set_backend("full")
 
