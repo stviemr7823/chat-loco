@@ -15,7 +15,8 @@ java -cp /path/to/gemma/gemma-cli/target/classes:/path/to/gemma/gemma-cli/target
 
 The classpath wildcard must remain in the value as a single argument; Chat Loco
 uses `shlex.split`, not a shell. The runner writes protocol JSON to stdout,
-and diagnostics to stderr. The source repository's Java build requires JDK 21.
+and diagnostics to stderr. The settings dialog also accepts an optional working
+directory and response timeout. The source repository's Java build requires JDK 21.
 
 Protocol 2 is newline-delimited JSON. `hello` returns capabilities. A
 `turn` supplies `event_id` and `text`; Gemma may send one or more
