@@ -108,7 +108,7 @@ class MainWindow(QMainWindow):
         self.memory_group = QActionGroup(self)
         self.memory_group.setExclusive(True)
         for label, kind in (("Off (plain chat)", "off"), ("Mini Gemma", "mini"),
-                            ("Full Gemma", "full")):
+                            ("Full Gemma (Java turn bridge)", "full")):
             act = QAction(label, self)
             act.setCheckable(True)
             act.setChecked(kind == "off")
@@ -121,6 +121,9 @@ class MainWindow(QMainWindow):
         mini_settings = QAction("Mini Gemma Settings...", self)
         mini_settings.triggered.connect(self.open_memory_settings)
         memory_menu.addAction(mini_settings)
+        full_settings = QAction("Full Gemma Settings...", self)
+        full_settings.triggered.connect(self.open_full_gemma_settings)
+        memory_menu.addAction(full_settings)
         new_session_action = QAction("New Session", self)
         new_session_action.triggered.connect(self.new_session)
         memory_menu.addAction(new_session_action)
@@ -402,8 +405,7 @@ class MainWindow(QMainWindow):
             elif kind == "full":
                 command = self.settings.value("full_gemma/command", "", type=str).strip()
                 if not command:
-                    raise ValueError("No command set. Add a [full_gemma] section with "
-                                     "command=... to ChatLoco.conf (Gemma chat-loco runner)")
+                    raise ValueError("Set the Java runner in Memory → Full Gemma Settings...")
                 argv = shlex.split(command)
                 self.gemma = GemmaController(argv, self.base_url, self.config,
                                              self.current_model, self.api_model, self)
@@ -500,6 +502,26 @@ class MainWindow(QMainWindow):
             self.settings.setValue("mini_gemma/db", db)
             if self._memory_actions["mini"].isChecked() and self.backend is not None:
                 self._set_backend("mini")
+
+    def open_full_gemma_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Full Gemma Settings")
+        form = QFormLayout(dialog)
+        command = QLineEdit(self.settings.value("full_gemma/command", "", type=str))
+        command.setPlaceholderText("java -cp ... GemmaCli chat-loco --root ...")
+        form.addRow("Java runner command:", command)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec():
+            value = command.text().strip()
+            if not value:
+                QMessageBox.warning(self, "Full Gemma", "Enter the Java runner command.")
+                return
+            self.settings.setValue("full_gemma/command", value)
+            if self._memory_actions["full"].isChecked() and self.gemma is not None:
+                self._set_backend("full")
 
     def new_session(self):
         self._log("Session", "New session requested")
