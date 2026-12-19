@@ -12,11 +12,13 @@ class _Worker(QObject):
     session_started = Signal()
     failed = Signal(str, str)
     closed = Signal()
+    model_exchange = Signal(str, str)
 
     def __init__(self, settings, host):
         super().__init__()
         self.settings = settings
         self.host = host
+        self.host.trace = self.model_exchange.emit
         self.process = None
 
     @Slot()
@@ -50,6 +52,7 @@ class _Worker(QObject):
     def set_model(self, host):
         try:
             self.process.new_session(self.host)
+            host.trace = self.model_exchange.emit
             self.host = host
             self.session_started.emit()
         except Exception as exc:
@@ -74,6 +77,7 @@ class GemmaController(QObject):
     session_started = Signal()
     failed = Signal(str, str)
     stopped = Signal()
+    model_exchange = Signal(str, str)
     _turn = Signal(str)
     _session = Signal()
     _model = Signal(object)
@@ -94,6 +98,7 @@ class GemmaController(QObject):
         self.worker.answered.connect(self.answered)
         self.worker.session_started.connect(self.session_started)
         self.worker.failed.connect(self.failed)
+        self.worker.model_exchange.connect(self.model_exchange)
         self.worker.closed.connect(self.thread.quit)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.stopped)
