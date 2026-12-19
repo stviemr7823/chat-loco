@@ -44,9 +44,19 @@ class GemmaBackend:
             if len(self._buffer) > 2_000_000:
                 raise RuntimeError("Gemma response exceeded 2 MB")
         raw, self._buffer = self._buffer.split(b"\n", 1)
-        packet = json.loads(raw)
-        if not isinstance(packet, dict) or "op" not in packet:
-            raise RuntimeError("Invalid Gemma response")
+        try:
+            packet = json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"Gemma stdout was not protocol JSON: {raw[:200]!r}") from exc
+        if not isinstance(packet, dict):
+            raise RuntimeError(f"Gemma response must be an object: {raw[:200]!r}")
+        if "op" not in packet:
+            if "protocol" in packet:
+                raise RuntimeError(
+                    f"Gemma runner uses protocol {packet['protocol']!r}; "
+                    "Full Gemma requires the Java 'chat-loco' runner (protocol 2)"
+                )
+            raise RuntimeError(f"Gemma response has no operation: {raw[:200]!r}")
         return packet
 
     def _exchange(self, request: dict, model: Callable[[list[dict]], str]) -> dict:
