@@ -13,9 +13,11 @@ class _Worker(QObject):
     failed = Signal(str, str)
     closed = Signal()
 
-    def __init__(self, command, base_url, config, model, api):
+    def __init__(self, command, cwd, timeout, base_url, config, model, api):
         super().__init__()
         self.command = command
+        self.cwd = cwd
+        self.timeout = timeout
         self.base_url = base_url
         self.config = config
         self.model = model
@@ -33,7 +35,7 @@ class _Worker(QObject):
     @Slot()
     def open(self):
         try:
-            self.backend = GemmaBackend(self.command)
+            self.backend = GemmaBackend(self.command, timeout=self.timeout, cwd=self.cwd)
             self.ready.emit()
         except Exception as exc:
             self.failed.emit("open", str(exc))
@@ -82,10 +84,10 @@ class GemmaController(QObject):
     _model = Signal(object, object, object)
     _close = Signal()
 
-    def __init__(self, command, base_url, config, model, api, parent):
+    def __init__(self, command, cwd, timeout, base_url, config, model, api, parent):
         super().__init__(parent)
         self.thread = QThread(self)
-        self.worker = _Worker(command, base_url, config, model, api)
+        self.worker = _Worker(command, cwd, timeout, base_url, config, model, api)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.open)
         self._turn.connect(self.worker.turn)
