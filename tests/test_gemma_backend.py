@@ -44,6 +44,11 @@ class GemmaBackendTests(unittest.TestCase):
             backend.close()
         self.assertIsNotNone(backend.proc.poll())
 
+    def test_old_protocol_fails_with_actionable_message(self):
+        old = 'import sys; print("{\\"protocol\\": 1, \\"name\\": \\"Stub\\"}", flush=True); sys.stdin.readline()'
+        with self.assertRaisesRegex(RuntimeError, "protocol 1.*protocol 2"):
+            GemmaBackend([sys.executable, "-u", "-c", old], timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
